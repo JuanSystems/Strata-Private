@@ -37,6 +37,17 @@ and the root of the same request both land. Prefixes are spared by the disk LRU 
 budget; past that the least recently used one is evicted, which is normally a workspace end, since every new chat
 restores the head. `STRATA_PREFIX_ROOT_SPILL=0` turns the per-workspace prefix off.
 
+Qwen's template renders the tools before the system text, so the start of the prompt up to the end of the tools block
+is the same for every system prompt behind the same tools: an agent's modes (another role and rules, the same
+functions) and its workspaces. The server finds that point by rendering the first system message with an empty
+text and sends it as `tools=N`. The engine cuts and checkpoints there and saves it as one more prefix, keyed by its
+ids, once per run. A mode switch then resumes past the tools instead of reading from token 0. The cut needs the disk
+store and is skipped below `--prompt-cache-root` or where another cut already lands. The write queue holds three
+prefixes, since the first request of a run can spill the tools block, the head and the workspace end. Restoring a
+prefix or a conversation also refreshes the LRU stamps of the shorter prefixes it starts with, so a workspace end is
+evicted before the head or the tools block (after a restart another mode's first request can match the tools block
+inside the previous mode's conversation instead of the tools prefix itself). `STRATA_PREFIX_TOOLS_SPILL=0` (engine) or `STRATA_TOOLS_PREFIX=0` (server) turns it off.
+
 | 64K document (P100) | no field | with the field |
 |---|---|---|
 | engine, raw prompts, questions 2-5 | 48.6 s | 0.35-0.53 s |

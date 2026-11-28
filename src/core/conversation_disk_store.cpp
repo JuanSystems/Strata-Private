@@ -58,6 +58,29 @@ static bool is_prefix_entry(const DiskEntry& e) {
     return e.prefix || prefix_snapshot(e);
 }
 
+// The LRU's use of a prefix: every shorter prefix entry that `full` starts with (the tools block
+// under the shared head, the head under a workspace end, any of them under a conversation) gets a
+// stamp newer than `full`'s own, so a leaf goes before its ancestors. Called by take() (a restore)
+// and put() (a write: before the room is made). best() always wins with the longest match, and a
+// resume from the RAM cache never reaches the store, so without this the shorter prefixes - the
+// ones every other mode and workspace falls back to - kept the oldest stamps and were evicted
+// first. Seen live: another mode resumed at the tools block from RAM, its head, its workspace end
+// and its conversation were written, and that put evicted the tools block and the first head.
+template <typename Entries>   // the manifest's container (a deque)
+static void touch_prefixes_of(Entries& entries, const std::vector<int32_t>& full, const DiskEntry* self,
+                              uint64_t& next_used) {
+    std::vector<DiskEntry*> under;
+    for (DiskEntry& o : entries)
+        if (&o != self && is_prefix_entry(o) && !o.ids.empty() && o.ids.size() < full.size() &&
+            std::equal(o.ids.begin(), o.ids.end(), full.begin()))
+            under.push_back(&o);
+    // longest first: the shortest (the one most others start with) ends with the newest stamp,
+    // so the head never goes before the workspace end built on it
+    std::sort(under.begin(), under.end(),
+              [](const DiskEntry* a, const DiskEntry* b) { return a->ids.size() > b->ids.size(); });
+    for (DiskEntry* o : under) o->used = next_used++;
+}
+
 // A CONVERSATION image never lands with the prefix shape. The turns cut (--conversation-spill-states
 // turns) captures a conversation at its deepest turn checkpoint: the live state IS that checkpoint,
 // and the chain kept it as well, so the entry looked exactly like a pinned shared prefix and every
@@ -318,12 +341,13 @@ bool ConversationDiskStore::put_async(SavedConversation&& image, uint64_t serial
         // loss is unrecoverable this run (the engine spills once per pin length), so a queued
         // prefix is NEVER dropped for an arriving conversation image: each kind only replaces
         // its own.
-        // Prefixes queue TWO deep: one request can spill two different ones back to back — the
-        // shared head (pin=N, the same for every workspace under zoocode's deep layout) and,
-        // a few thousand tokens later, the end of that workspace's own system prompt. With one
-        // slot the second dropped the first whenever the writer was still busy, and the head
-        // (already counted as held) was lost for the run.
-        const size_t queue_cap = prefix ? 2 : 1;
+        // Prefixes queue THREE deep: one request can spill three different ones back to back —
+        // the end of the tools block (tools=N, the same for every mode and workspace), the shared
+        // head (pin=N, the same for every workspace under zoocode's deep layout) and, a few
+        // thousand tokens later, the end of that workspace's own system prompt. With one slot the
+        // second dropped the first whenever the writer was still busy, and the head (already
+        // counted as held) was lost for the run.
+        const size_t queue_cap = prefix ? 3 : 1;
         size_t queued_same = 0;
         for (const PendingWrite& q : pending_) queued_same += q.prefix == prefix ? 1 : 0;
         if (queued_same >= queue_cap)
@@ -1245,6 +1269,10 @@ bool ConversationDiskStore::put_impl(SavedConversation&& image, uint64_t serial,
     // is the host footprint of the K/V + running state, which is what the v1 file format stores
     // (the file's overhead is ~80 B header + per-array length fields, <1% of the K/V at 72K tokens).
     const uint64_t est_file = image.bytes();
+    // A write is a use of the prefixes the new entry starts with: stamp them BEFORE the room is
+    // made, so the eviction this write may need takes a leaf, not the tools block or the head
+    // the new entry was built on (a resume from the RAM cache never touched them).
+    touch_prefixes_of(entries_, e.ids, nullptr, next_used_);
     while (!entries_.empty() && bytes_ + est_file > budget_) {
         if (!evict_oldest()) break;   // nothing to evict: keep going (best effort)
     }
@@ -1315,6 +1343,7 @@ bool ConversationDiskStore::put_impl(SavedConversation&& image, uint64_t serial,
         w_stage_ += stage_bytes;
     }
     e.used = next_used_++;
+    touch_prefixes_of(entries_, e.ids, nullptr, next_used_);   // newer than the leaf just written, as take() leaves them
     bytes_ += e.file_bytes;   // main + stage files: erase()/evict_oldest() subtract the same total
     entries_.push_back(std::move(e));
     // use_serial, NOT serial: serials_ mirrors entries_[i].serial (find_by_serial's lookup —
@@ -1560,6 +1589,10 @@ std::optional<SavedConversation> ConversationDiskStore::take(const ConversationC
         bytes_ += en.file_bytes - old_bytes;
         en.used = next_used_++;
         last_take_bytes_ = en.file_bytes;
+        // A restore is a use of every shorter prefix the taken entry starts with, a conversation's
+        // too: after a restart another mode's first request matched the tools block inside the
+        // previous mode's conversation (the same 6,889 tokens; the conversation won the tie).
+        touch_prefixes_of(entries_, en.ids, &en, next_used_);
         break;
     }
     ++restores_;
@@ -1580,7 +1613,8 @@ bool ConversationDiskStore::evict_oldest(uint64_t protect_serial) {
     // layout every workspace adds its own prefix (the end of its system prompt, hundreds of MiB),
     // and an unconditional spare let them fill the disk and starve every conversation. Past
     // half, prefixes compete in the plain LRU — the shared head is restored by every new
-    // conversation (take() bumps its stamp), so a workspace not opened for a while goes first.
+    // conversation (take() bumps its stamp, and the stamps of the shorter prefixes the taken one
+    // starts with), so a workspace not opened for a while goes first.
     uint64_t prefix_bytes = 0;
     for (const DiskEntry& e : entries_)
         if (is_prefix_entry(e)) prefix_bytes += e.file_bytes;
@@ -2160,6 +2194,7 @@ bool ConversationDiskStore::append_delta(size_t base_index, uint64_t keep_tokens
     // Make room for the record in the disk budget (put_impl's pattern): the base is marked
     // in use first, so the LRU victim is never it while anything else can go.
     entries_[base_index].used = next_used_++;
+    touch_prefixes_of(entries_, image.live.ids, &entries_[base_index], next_used_);   // and the prefixes it starts with
     while (bytes_ + need > budget_ && !entries_.empty()) {
         if (!evict_oldest(base_serial)) break;   // nothing else to give: over budget, best effort
     }

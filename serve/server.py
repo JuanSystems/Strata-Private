@@ -1721,6 +1721,11 @@ class StrataEngine:
             pn = prefix.get("tokens")
             if isinstance(pn, int) and not isinstance(pn, bool) and pn > 0:
                 keys += f" pin={pn}"
+        # the end of the tools block (Service.prepare puts it in `_tools_end`): one more checkpoint there, saved as a
+        # prefix every system prompt behind the same tools shares.  An engine without the key skips it.
+        te = sampling.get("_tools_end")
+        if isinstance(te, int) and not isinstance(te, bool) and te > 0:
+            keys += f" tools={te}"
         # restore points (Service.prepare puts them in `_restore`; only the DeepSeek engine gets them)
         keys += StrataEngine.restore_keys(sampling)
         # logprobs: the engine writes an `LP` line after each `T` line (an engine without them ignores
@@ -6166,6 +6171,13 @@ class Service:
         if req is not None and req.get("strata_prefix") is not None:
             req["strata_prefix"] = self.resolve_prefix(req["strata_prefix"], messages, tools, kwargs, ids, bool(images) or ds_pics)
         if req is not None:
+            # the end of the tools block, shared by every system prompt behind the same tools (an agent's modes): the
+            # engine's tools=N checkpoint; never a client's own (an underscore key, like _restore)
+            req.pop("_tools_end", None)
+            if req.get("strata_checkpoint") is not False and self.family != "deepseek41":
+                te = self.resolve_tools_end(messages, tools, kwargs, ids, bool(images) or ds_pics)
+                if te:
+                    req["_tools_end"] = te
             self.set_restore_points(req, ids, bool(images) or ds_pics)
         return ids, kwargs.get("enable_thinking", True) is not False, max_new
 
@@ -6239,31 +6251,10 @@ class Service:
             print("[strata] strata_prefix ignored: the request has images", flush=True)
             return {}
         what = ",".join(f"{k}={v}" for k, v in spec.items())
-
-        def lcp(a, b):
-            n = 0
-            for x, y in zip(a, b):
-                if x != y:
-                    break
-                n += 1
-            return n
+        lcp = self.common_start
 
         def head_ids(msgs):
-            """The ids the rendered `msgs` start with (a message's trailing marker cut at PREFIX_END when it is there)."""
-            marked, marked_tools, changed = mark_think_literals(msgs, tools, self.literals)
-            effort = kwargs.get("reasoning_effort")
-            off = kwargs.get("enable_thinking") is False        # render_prompt's rule for #458's effort_end
-            kw = ({k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
-                  if self.effort_end and (off or effort not in (None, "", "xhigh", "high")) else dict(kwargs))
-            kw["add_generation_prompt"] = False
-            text = self.template.render(marked, tools=marked_tools, **kw)
-            cut = text.find(self.PREFIX_END)
-            if cut >= 0:
-                text = text[:cut]
-            if changed:
-                text, plain = unmark_think_literals(text, self.literals)
-                return self.tok.encode(text, parse_special=True, plain=plain)
-            return self.tok.encode(text, parse_special=True)
+            return self.prefix_head_ids(msgs, tools, kwargs)
 
         if "tokens" in spec:
             n = spec["tokens"]
@@ -6289,6 +6280,61 @@ class Service:
                   f"(common start {n})", flush=True)
             return {}
         return {"tokens": n}
+
+    @staticmethod
+    def common_start(a, b) -> int:
+        """How many leading ids `a` and `b` share."""
+        n = 0
+        for x, y in zip(a, b):
+            if x != y:
+                break
+            n += 1
+        return n
+
+    def prefix_head_ids(self, msgs, tools, kwargs):
+        """The ids the rendered `msgs` start with (a message's trailing marker cut at PREFIX_END when it is there)."""
+        marked, marked_tools, changed = mark_think_literals(msgs, tools, self.literals)
+        effort = kwargs.get("reasoning_effort")
+        off = kwargs.get("enable_thinking") is False        # render_prompt's rule for #458's effort_end
+        kw = ({k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
+              if self.effort_end and (off or effort not in (None, "", "xhigh", "high")) else dict(kwargs))
+        kw["add_generation_prompt"] = False
+        text = self.template.render(marked, tools=marked_tools, **kw)
+        cut = text.find(self.PREFIX_END)
+        if cut >= 0:
+            text = text[:cut]
+        if changed:
+            text, plain = unmark_think_literals(text, self.literals)
+            return self.tok.encode(text, parse_special=True, plain=plain)
+        # a few entries: an agent re-sends the same tools and the same shared head on every request
+        cache = self.__dict__.setdefault("_head_cache", {})
+        out = cache.get(text)
+        if out is None:
+            out = self.tok.encode(text, parse_special=True)
+            if len(cache) >= 4:
+                cache.pop(next(iter(cache)))
+            cache[text] = out
+        return out
+
+    def resolve_tools_end(self, messages, tools, kwargs, ids, has_images=False) -> int:
+        """Where the tools block ends in the rendered prompt: the ids the prompt shares with the same request whose
+        system message says nothing.  A template that renders the tools BEFORE the system text (Qwen's) puts there
+        the start every system prompt behind the same tools shares - an agent's modes (another role and rules, the
+        same functions) and its workspaces.  The engine keeps a checkpoint there (`tools=N`) and saves it as one more
+        prefix, so a new mode resumes past the tools instead of reading everything from token 0.  0 when there is no
+        such point: no tools, no leading system message, images, a template that puts the system text first (the
+        common start is then the role header alone, which the engine's floor turns down) or STRATA_TOOLS_PREFIX=0."""
+        if (has_images or not tools or os.environ.get("STRATA_TOOLS_PREFIX", "1") == "0" or not isinstance(messages, list)
+                or not messages or not isinstance(messages[0], dict)
+                or messages[0].get("role") not in ("system", "developer")):
+            return 0
+        try:
+            head = self.prefix_head_ids([{**messages[0], "content": self.PREFIX_END}], tools, kwargs)
+        except Exception as e:   # a template that refuses the probe: no tools point, the request goes on
+            print(f"[strata] tools prefix: not marked ({type(e).__name__}: {e})", flush=True)
+            return 0
+        n = self.common_start(head, ids)
+        return n if 0 < n < len(ids) - 1 else 0
 
     def drop_embeddings(self) -> None:
         """Delete the combined image file prepare() wrote when no run() took it over (a run deletes its own as it

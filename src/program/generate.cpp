@@ -12033,6 +12033,7 @@ int main(int argc, char** argv) {
         // length, not the length alone: two workspaces can render prompts of the same length. After a
         // restart nothing is seeded: a new chat of a workspace whose end is on disk restores it and
         // reads from there, so the cut is never reached again (the store's put dedup is the belt).
+        // The ends of the tools blocks (tools=N) are held here the same way.
         std::vector<std::pair<int64_t, uint64_t>> prefix_held_roots;
         // generic: the engine's ids are std::vector<long> on Linux x86_64, int32_t elsewhere
         auto ids_hash = [](const auto& v, size_t n) {
@@ -16237,6 +16238,10 @@ int main(int argc, char** argv) {
             // a parked conversation holding it stays parked) and a later request that resumes from it does not park the
             // branch it leaves: N queries cost one prefix, not N.  Absent = as before.
             int64_t req_pin = 0;
+            // tools=N (the server's end of the tools block): one more cut and checkpoint at N, spilled as a prefix of its
+            // own - every system prompt behind the same tools (an agent's modes, its workspaces) shares the first N
+            // tokens.  Absent = as before.
+            int64_t req_tools = 0;
             // tuning keys (setup's calibration measures settings without restarting the engine): the PCIe share of
             // the missed experts and the draft-probability floor, for this request only
             double req_pcie_frac = o.pcie_frac, req_spec_min_p = o.spec_min_p;
@@ -16267,6 +16272,7 @@ int main(int argc, char** argv) {
                     else if (key == "ckpt") req_ckpt = std::atoi(tok.c_str() + eq + 1) != 0;
                     else if (key == "prefill") req_prefill_only = std::atoi(tok.c_str() + eq + 1) != 0;
                     else if (key == "pin") req_pin = std::max<long long>(0, std::atoll(tok.c_str() + eq + 1));
+                    else if (key == "tools") req_tools = std::max<long long>(0, std::atoll(tok.c_str() + eq + 1));
                     else if (key == "temperature") req_temperature = fv;
                     else if (key == "top_p") req_top_p = fv;
                     else if (key == "top_k") req_top_k = std::atoi(tok.c_str() + eq + 1);
@@ -18681,6 +18687,29 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+            // ── tools=N (STRATA_PREFIX_TOOLS_SPILL, default on; =0 is the A/B escape): the server's end of the tools
+            // block.  Qwen's template renders the tools BEFORE the system text, so the first N tokens are the same for
+            // every system prompt behind the same tools: an agent's modes (zoocode's senior and code: another role and
+            // rules, the same functions) and its workspaces.  Without a checkpoint there a mode switch diverges below the
+            // pin and the root and reads the whole prompt from token 0 again (the recurrent layers resume only from a
+            // saved state).  One more cut, checkpointed and spilled as a prefix of its own (keyed by its ids, like a
+            // workspace end), once per run per tools block: the next request with these tools restores it from disk
+            // and reads from N, so the cut is not reached again.  Not below --prompt-cache-root (a small block is
+            // cheaper to read again than the part costs), not where another cut already lands, and only with the disk
+            // store (without it the extra checkpoint would only cost RAM).
+            static const bool tools_spill_env = [] {
+                const char* e = std::getenv("STRATA_PREFIX_TOOLS_SPILL");
+                return e == nullptr || std::strcmp(e, "0") != 0;
+            }();
+            int64_t tools_at = -1;
+            std::pair<int64_t, uint64_t> tools_key{0, 0};
+            if (tools_spill_env && req_tools > read_from && req_tools >= (int64_t) o.prompt_cache_root &&
+                req_tools < n - 1 && req_ckpt && o.prompt_cache >= 3 && disk_store_ptr != nullptr && spill_attached &&
+                req_tools != pin_at && req_tools != root_at && req_tools != turn_at && req_tools != message_at) {
+                tools_key = {req_tools, ids_hash(ids, (size_t) req_tools)};
+                if (std::find(prefix_held_roots.begin(), prefix_held_roots.end(), tools_key) == prefix_held_roots.end())
+                    tools_at = req_tools;
+            }
             // --prompt-cache-before-turn N (opt-in): one more cut N tokens before the turn boundary.  A client that
             // re-renders the end of its last message on a retry (a refreshed timestamp after a stop or a restart)
             // diverges before the turn checkpoint; this one still matches, so the retry reads about N tokens again
@@ -18690,7 +18719,7 @@ int main(int argc, char** argv) {
                 ? strata::program::conv_cache::before_turn_checkpoint_at(read_from, turn_at, o.prompt_cache_before_turn)
                 : -1;
             if (before_at >= 0 && (before_at == reread_to || before_at == root_at || before_at == message_at ||
-                                   before_at == pin_at || before_at >= n - 1))
+                                   before_at == pin_at || before_at == tools_at || before_at >= n - 1))
                 before_at = -1;
             if (before_at >= 0) {
                 static bool said_before = false;
@@ -18702,9 +18731,10 @@ int main(int argc, char** argv) {
                 }
             }
             std::vector<int64_t> cuts = {reread_to, root_at, message_at, turn_at, n - 1};
-            if (pin_at >= 0 || before_at >= 0) {
+            if (pin_at >= 0 || before_at >= 0 || tools_at >= 0) {
                 if (pin_at >= 0) cuts.push_back(pin_at);
                 if (before_at >= 0) cuts.push_back(before_at);
+                if (tools_at >= 0) cuts.push_back(tools_at);
                 std::sort(cuts.begin(), cuts.end());   // the skipped -1s first, n - 1 still last
             }
             int64_t at = read_from;
@@ -18808,13 +18838,14 @@ int main(int argc, char** argv) {
                 // before_at is kinded `message` (a point inside the history, not a turn boundary): the spill's
                 // resume set takes it only as the deepest checkpoint below a --conversation-spill-states turns cut.
                 if ((to == turn_at || to == root_at || to == message_at || to == pin_at || to == before_at ||
-                     (req_ckpt && to == n - 1)) &&
+                     to == tools_at || (req_ckpt && to == n - 1)) &&
                     !checkpoint_at(to, nullptr, to == message_at && to != turn_at && to != root_at && to != pin_at &&
                                    to != n - 1,
                                    to == n - 1 ? strata::core::CheckpointKind::end_of_prompt
                                    : to == turn_at ? strata::core::CheckpointKind::turn
                                    : to == root_at ? strata::core::CheckpointKind::root
                                    : to == pin_at ? strata::core::CheckpointKind::pin
+                                   : to == tools_at ? strata::core::CheckpointKind::root   // a system-prompt cut too
                                    : strata::core::CheckpointKind::message,   // the tail kind leaves first
                                    to == before_at)) {
                     if (!ckpt_why.empty() || !checkpoint_failure_is_survivable()) {   // #3350: only an unwell GPU ends the request
@@ -18841,6 +18872,20 @@ int main(int argc, char** argv) {
                             std::fprintf(stderr, "strata serve: prefix cache: the %lld-token system prompt end's "
                                                  "checkpoint was not kept\n", (long long) root_at);
                         }
+                    }
+                }
+                // ── The tools block's prefix (tools=N): the same capture, keyed by its ids as above. A failed
+                // capture is not recorded: the next request with these tools that reads past N retries.
+                if (to == tools_at) {
+                    const ConvCheckpoint* tools_ckpt = nullptr;
+                    for (const ConvCheckpoint& c : checks)
+                        if ((int64_t) c.ids.size() == tools_at) tools_ckpt = &c;
+                    if (tools_ckpt != nullptr) {
+                        if (spill_prefix_snapshot(tools_at, *tools_ckpt, "tools block", false))
+                            prefix_held_roots.push_back(tools_key);
+                    } else {
+                        std::fprintf(stderr, "strata serve: prefix cache: the %lld-token tools block's checkpoint "
+                                             "was not kept\n", (long long) tools_at);
                     }
                 }
                 if (to == pin_at) {

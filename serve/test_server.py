@@ -1781,6 +1781,62 @@ class SharedPrefix(unittest.TestCase):
         self.assertEqual(ids, self.svc.prepare(self.MSGS, None, {}, 16)[0])
 
 
+class ToolsPrefix(unittest.TestCase):
+    """tools=N: where the tools block ends.  Qwen's template renders the tools before the system text, so two system
+    prompts behind the same tools (an agent's modes) share exactly the first N ids; the engine keeps a checkpoint there
+    and saves it as a prefix of its own."""
+
+    TOOLS = [{"type": "function", "function": {"name": "read_file", "description": "Read a file of the workspace.",
+                                               "parameters": {"type": "object",
+                                                              "properties": {"path": {"type": "string"}}}}},
+             {"type": "function", "function": {"name": "write_to_file", "description": "Write a file.",
+                                               "parameters": {"type": "object",
+                                                              "properties": {"path": {"type": "string"},
+                                                                             "content": {"type": "string"}}}}}]
+
+    @classmethod
+    def setUpClass(cls):
+        tok = ByteTokenizer()
+        cls.svc = Service(MockEngine(tok, "ok", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        cls.tok = tok
+
+    @staticmethod
+    def chat(system):
+        return [{"role": "system", "content": system}, {"role": "user", "content": "hello"}]
+
+    def test_two_modes_share_the_tools_block(self):
+        senior, code = self.chat("Senior architect: plan first. " * 8), self.chat("Code mode: write the code. " * 8)
+        req_a, req_b = {}, {}
+        ids_a, _, _ = self.svc.prepare(senior, self.TOOLS, {}, 16, req=req_a)
+        ids_b, _, _ = self.svc.prepare(code, self.TOOLS, {}, 16, req=req_b)
+        n = req_a["_tools_end"]
+        self.assertEqual(n, req_b["_tools_end"])
+        self.assertEqual(ids_a[:n], ids_b[:n])                  # every mode shares it...
+        self.assertNotEqual(ids_a[n], ids_b[n])                 # ...and it is all they share
+        self.assertTrue(self.tok.decode(ids_a[:n], errors="replace").rstrip().endswith("</IMPORTANT>"))
+        self.assertLess(n, req_a["strata_prefix"]["tokens"])    # below the auto pin at the system message's end
+        self.assertIn(f"tools={n}", StrataEngine.sampling_keys(req_a).split())
+
+    def test_no_tools_point(self):
+        cases = [(self.chat("S"), None, {}),                                         # no tools
+                 ([{"role": "user", "content": "hello"}], self.TOOLS, {}),          # no system message
+                 (self.chat("S"), self.TOOLS, {"strata_checkpoint": False})]        # a one-shot probe
+        for msgs, tools, req in cases:
+            self.svc.prepare(msgs, tools, {}, 16, req=req)
+            self.assertNotIn("_tools_end", req, (msgs, tools))
+            self.assertFalse([k for k in StrataEngine.sampling_keys(req).split() if k.startswith("tools=")])
+        with mock.patch.dict(os.environ, {"STRATA_TOOLS_PREFIX": "0"}):
+            req = {}
+            self.svc.prepare(self.chat("S"), self.TOOLS, {}, 16, req=req)
+            self.assertNotIn("_tools_end", req)
+        req = {"_tools_end": 5}                                   # never a client's own
+        self.svc.prepare(self.chat("S"), None, {}, 16, req=req)
+        self.assertNotIn("_tools_end", req)
+        for bad in (0, -3, True, "12", 1.5):
+            self.assertFalse([k for k in StrataEngine.sampling_keys({"_tools_end": bad}).split()
+                              if k.startswith("tools=")], bad)
+
+
 class AutoPrefix(unittest.TestCase):
     """The prefix cache: a conversation with leading system/developer message(s) — its FIRST turn
     and every CONTINUING turn — resolves to strata_prefix {"messages": k} even when the client

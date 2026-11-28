@@ -3265,6 +3265,141 @@ int main() {
         }
     }
 
+    // ── 63. The tools block's prefix (tools=N) under the heads and the workspace ends: one request spills three
+    // prefixes back to back and all land; another mode (another head behind the same tools) resumes at the tools
+    // block's end; restoring a workspace end is a use of the head and the tools block it starts with, so past half
+    // the budget the LRU evicts another workspace's end (a leaf) before them ──────────────────────────────────────
+    {
+        auto extend = [](std::vector<int32_t> v, int32_t base, size_t extra) {
+            for (int32_t i = 0; i < (int32_t) extra; ++i) v.push_back(base + i);
+            return v;
+        };
+        const std::vector<int32_t> tools_ids = extend({}, 80000, 300);
+        const std::vector<int32_t> head = extend(tools_ids, 81000, 100);    // the senior mode's head
+        const std::vector<int32_t> mode2 = extend(tools_ids, 83000, 100);   // the code mode's head: the same tools
+        const std::vector<int32_t> ws_a = extend(head, 82000, 100);
+        const std::vector<int32_t> ws_b = extend(head, 85000, 100);
+        auto conv_of_a = [&]() {
+            SavedConversation s = pin_image(extend(ws_a, 95000, 50));
+            s.checkpoints[0] = jckpt(ws_a, 23);
+            return s;
+        };
+        const auto rdir = dir / "tools_prefixes";
+        uint64_t four_bytes = 0, b_bytes = 0, conv_bytes = 0;
+        {
+            ConversationDiskStore store((dir / "tools_sizes").string(), 1ull << 30, &id);
+            (void) store.put(pin_image(tools_ids), 1, id, {}, true);
+            (void) store.put(pin_image(head), 2, id, {}, true);
+            (void) store.put(pin_image(ws_a), 3, id, {}, true);
+            const uint64_t three = store.bytes();
+            (void) store.put(pin_image(ws_b), 4, id, {}, true);
+            four_bytes = store.bytes();
+            b_bytes = four_bytes - three;
+            (void) store.put(conv_of_a(), 10, id);
+            conv_bytes = store.bytes() - four_bytes;
+        }
+        {
+            ConversationDiskStore store(rdir.string(), 1ull << 30, &id);
+            check(store.put_async(pin_image(tools_ids), 1, id, {}, true), "63: the tools block queues");
+            check(store.put_async(pin_image(head), 2, id, {}, true), "63: the head queues behind it");
+            check(store.put_async(pin_image(ws_a), 3, id, {}, true), "63: the workspace end queues behind both");
+            store.flush_pending();
+            check(fs::exists(rdir / "pfx-1.bin") && fs::exists(rdir / "pfx-2.bin") && fs::exists(rdir / "pfx-3.bin"),
+                  "63: three prefixes queued back to back all land");
+            auto m = store.best(extend(mode2, 84000, 50), {}, false);
+            check(m.serial == 1 && m.tokens == 300, "63: another mode resumes at the end of the tools block");
+            m = store.best(extend(ws_a, 84000, 50), {}, false);
+            check(m.serial == 3 && m.tokens == 500, "63: the same workspace and mode still resumes at its own end");
+        }
+        fs::remove_all(rdir);
+        {
+            const uint64_t budget = four_bytes + conv_bytes - b_bytes / 2;
+            check(four_bytes > budget / 2, "63: (setup) the prefixes take more than half the budget");
+            ConversationDiskStore store(rdir.string(), budget, &id);
+            check(store.put(pin_image(tools_ids), 1, id, {}, true), "63: the tools block lands");
+            check(store.put(pin_image(head), 2, id, {}, true), "63: the head lands");
+            check(store.put(pin_image(ws_a), 3, id, {}, true), "63: A's end lands");
+            check(store.put(pin_image(ws_b), 4, id, {}, true), "63: B's end lands");
+            {
+                ConversationCache::Match m = store.best(extend(ws_a, 93200, 50), {}, false);
+                check(m.serial == 3, "63: a new chat of A restores A's end");
+                (void) store.take(m, id);
+            }
+            // the tools block and the head were put first, but A's take used them: B's end is the oldest now
+            check(store.put(conv_of_a(), 10, id), "63: a conversation lands over budget pressure");
+            check(fs::exists(rdir / "pfx-1.bin") && fs::exists(rdir / "pfx-2.bin") && fs::exists(rdir / "pfx-3.bin") &&
+                      !fs::exists(rdir / "pfx-4.bin"),
+                  "63: the LRU evicts the unused workspace end, never the tools block or the head A starts with");
+            check(store.bytes() <= budget, "63: the store stays inside its budget");
+        }
+        fs::remove_all(rdir);
+        // a CONVERSATION restored is a use of the prefixes it starts with too: after a restart another mode's
+        // first request can match the tools block inside the previous mode's conversation (a tie the
+        // conversation wins), and only the conversation's stamp moved; the next park evicted the tools block
+        const std::vector<int32_t> ws_m2 = extend(mode2, 86000, 100);
+        auto conv_of_m2 = [&]() {
+            SavedConversation s = pin_image(extend(ws_m2, 96000, 50));
+            s.checkpoints[0] = jckpt(ws_m2, 23);
+            return s;
+        };
+        {
+            const uint64_t budget = four_bytes + 2 * conv_bytes - b_bytes / 2;
+            ConversationDiskStore store(rdir.string(), budget, &id);
+            check(store.put(pin_image(tools_ids), 1, id, {}, true), "63: (conv) the tools block lands");
+            check(store.put(pin_image(head), 2, id, {}, true), "63: (conv) the head lands");
+            check(store.put(pin_image(ws_a), 3, id, {}, true), "63: (conv) A's end lands");
+            check(store.put(pin_image(ws_b), 4, id, {}, true), "63: (conv) B's end lands");
+            check(store.put(conv_of_a(), 10, id), "63: (conv) A's conversation lands");
+            {
+                ConversationCache::Match m = store.best(extend(extend(ws_a, 95000, 50), 97000, 20), {}, false);
+                check(m.serial == 10, "63: (conv) the next turn of A restores A's conversation");
+                (void) store.take(m, id);
+            }
+            check(store.put(conv_of_m2(), 11, id), "63: (conv) another mode's conversation lands over budget pressure");
+            check(fs::exists(rdir / "pfx-1.bin") && fs::exists(rdir / "pfx-2.bin") && fs::exists(rdir / "pfx-3.bin") &&
+                      !fs::exists(rdir / "pfx-4.bin"),
+                  "63: (conv) the LRU evicts the unused workspace end, never a prefix A's conversation starts with");
+            check(store.bytes() <= budget, "63: (conv) the store stays inside its budget");
+        }
+        fs::remove_all(rdir);
+        // the live case: the second mode resumes at the tools block from the RAM cache (no take() at all),
+        // then its head, its workspace end and its conversation are written; the last put needs room. A write
+        // is a use of the prefixes the new entry starts with, so the victim is the first mode's conversation
+        // (a leaf), never the tools block both modes start with
+        uint64_t six_bytes = 0, pfx_bytes = 0;
+        {
+            ConversationDiskStore store((dir / "tools_sizes_live").string(), 1ull << 30, &id);
+            (void) store.put(pin_image(tools_ids), 1, id, {}, true);
+            (void) store.put(pin_image(head), 2, id, {}, true);
+            (void) store.put(pin_image(ws_a), 3, id, {}, true);
+            const uint64_t before_conv = store.bytes();
+            (void) store.put(conv_of_a(), 10, id);
+            const uint64_t conv_a_bytes = store.bytes() - before_conv;
+            (void) store.put(pin_image(mode2), 5, id, {}, true);
+            (void) store.put(pin_image(ws_m2), 6, id, {}, true);
+            six_bytes = store.bytes();
+            pfx_bytes = six_bytes - conv_a_bytes;
+        }
+        {
+            const uint64_t budget = six_bytes + conv_bytes / 2;
+            check(pfx_bytes > budget / 2, "63: (live, setup) the prefixes take more than half the budget");
+            ConversationDiskStore store(rdir.string(), budget, &id);
+            check(store.put(pin_image(tools_ids), 1, id, {}, true), "63: (live) the tools block lands");
+            check(store.put(pin_image(head), 2, id, {}, true), "63: (live) the senior head lands");
+            check(store.put(pin_image(ws_a), 3, id, {}, true), "63: (live) the senior workspace end lands");
+            check(store.put(conv_of_a(), 10, id), "63: (live) the senior conversation lands");
+            check(store.put(pin_image(mode2), 5, id, {}, true), "63: (live) the code head lands");
+            check(store.put(pin_image(ws_m2), 6, id, {}, true), "63: (live) the code workspace end lands");
+            check(store.put(conv_of_m2(), 11, id), "63: (live) the code conversation lands over budget pressure");
+            check(fs::exists(rdir / "pfx-1.bin"), "63: (live) the tools block both modes start with is kept");
+            check(fs::exists(rdir / "pfx-2.bin") && fs::exists(rdir / "pfx-3.bin") && fs::exists(rdir / "pfx-5.bin") &&
+                      fs::exists(rdir / "pfx-6.bin") && fs::exists(rdir / "conv-11.bin") &&
+                      !fs::exists(rdir / "conv-10.bin"),
+                  "63: (live) the victim is the older conversation, a leaf");
+            check(store.bytes() <= budget, "63: (live) the store stays inside its budget");
+        }
+    }
+
     fs::remove_all(dir);
     std::printf("conversation_disk_store_test: %d checks passed\n", checks);
     return 0;

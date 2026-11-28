@@ -151,6 +151,14 @@ Así, una conversación nueva del mismo repo retoma desde ahí y no desde la cab
 encima de la mitad del presupuesto, los prefijos también compiten en el LRU: se va el workspace que lleva
 más tiempo sin usarse y la cabeza compartida se queda. Con `STRATA_PREFIX_ROOT_SPILL=0` solo se guarda
 el pin, como antes.
+- **Un prefijo para el bloque de tools.** La plantilla de Qwen pone las tools antes del texto de sistema,
+así que todos los modos de un agente (senior, code…) comparten los primeros tokens aunque su rol y sus
+reglas sean distintos. El servidor calcula dónde acaba ese bloque y se lo manda al motor (`tools=N`); el
+motor guarda un checkpoint ahí y lo escribe como un `pfx-*.bin` más. Al cambiar de modo, la conversación
+retoma desde el final de las tools en vez de releer todo desde el token 0. Restaurar un prefijo o una
+conversación cuenta como uso de los prefijos más cortos con los que empieza, así que el LRU borra antes el final de un
+workspace que la cabeza o las tools. `STRATA_PREFIX_TOOLS_SPILL=0` (motor) o `STRATA_TOOLS_PREFIX=0`
+(servidor) lo apagan.
 - **Si el disco está lleno o el archivo está corrupto, no rompe nada.** La conversación se descarta y el
 motor cae en el comportamiento de siempre: releer el prompt.
 - **A/B seguro.** Con `--conversation-spill-gib 0` no se crea ningún archivo y el camino es el del motor
