@@ -175,8 +175,8 @@ public:
     // After a successful write the writer also runs the superseded cleanup (same-branch
     // older spills are deleted), so a retry loop does not pile up conv-<serial>.bin files.
     // `prefix = true`: a shared-prefix snapshot (see put()); the queue holds ONE conversation
-    // image plus ONE prefix image, and a prefix is never dropped in favor of a conversation
-    // image (its loss is unrecoverable this run; a dropped conversation capture is usually
+    // image plus TWO prefix images (the shared head and a workspace's system-prompt end), and
+    // a prefix is never dropped in favor of a conversation image (its loss is unrecoverable this run; a dropped conversation capture is usually
     // the superseded older capture of the same conversation anyway).
     bool put_async(SavedConversation&& image, uint64_t serial, const SessionFileIdentity& id,
                    const SessionWriteOptions& options = {}, bool prefix = false);

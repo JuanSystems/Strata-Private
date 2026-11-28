@@ -12027,6 +12027,22 @@ int main(int argc, char** argv) {
         auto prefix_pin_held = [&](int64_t pin) {
             return std::find(prefix_held_pins.begin(), prefix_held_pins.end(), pin) != prefix_held_pins.end();
         };
+        // System-prompt ends spilled as their own prefix this run (STRATA_PREFIX_ROOT_SPILL): one per
+        // workspace under zoocode's deep layout, where the request's pin=N is the shared head and the
+        // end of the system prompt (cwd, project rules) differs per repo. Keyed by the ids' hash and
+        // length, not the length alone: two workspaces can render prompts of the same length. After a
+        // restart nothing is seeded: a new chat of a workspace whose end is on disk restores it and
+        // reads from there, so the cut is never reached again (the store's put dedup is the belt).
+        std::vector<std::pair<int64_t, uint64_t>> prefix_held_roots;
+        // generic: the engine's ids are std::vector<long> on Linux x86_64, int32_t elsewhere
+        auto ids_hash = [](const auto& v, size_t n) {
+            uint64_t h = 1469598103934665603ull;   // FNV-1a over the token ids
+            for (size_t i = 0; i < n && i < v.size(); ++i) {
+                h ^= (uint32_t) v[i];
+                h *= 1099511628211ull;
+            }
+            return h;
+        };
         // Disk sessions: what a session file is bound to.  The model fingerprint samples every model input this
         // engine loaded, by role (conversation_file.hpp), once; the config fingerprint covers the RESOLVED settings
         // that change what the saved bytes mean - the rope (K is cached post-RoPE), the loaded control vector, the
@@ -12315,8 +12331,11 @@ int main(int argc, char** argv) {
         // `what` names the path in the log. Returns true when this pin length is DONE for this
         // run (already held on disk, enqueued now, or the store took it); false only when the
         // capture itself failed (the pinned prefix stays in the session chain either way).
-        auto spill_prefix_snapshot = [&](int64_t pin_len, const ConvCheckpoint& pc, const char* what) -> bool {
-            if (pin_len < 1 || prefix_pin_held(pin_len)) return true;
+        // `by_len = false`: the caller tracks what is held itself (a system-prompt end, keyed by its
+        // ids — prefix_held_roots); the length set is neither consulted nor grown.
+        auto spill_prefix_snapshot = [&](int64_t pin_len, const ConvCheckpoint& pc, const char* what,
+                                         bool by_len = true) -> bool {
+            if (pin_len < 1 || (by_len && prefix_pin_held(pin_len))) return true;
             static bool said_no_store = false;
             if (disk_store_ptr == nullptr || !spill_attached) {
                 if (!said_no_store) {
@@ -12403,7 +12422,7 @@ int main(int argc, char** argv) {
                 // under a layer split), dedups an identical prefix a previous run left, and
                 // never drops it for a queued conversation image.
                 if (disk_store_ptr->put_async(std::move(image), serial, spill_identity, {}, true)) {
-                    prefix_held_pins.push_back(pin_len);
+                    if (by_len) prefix_held_pins.push_back(pin_len);
                     std::fprintf(stderr, "strata serve: prefix cache [%s]: pinned %lld shared "
                                          "tokens, spilled %.1f MiB as pfx-%llu.bin%s in %.1f ms "
                                          "(the first request of every conversation that starts "
@@ -18597,12 +18616,30 @@ int main(int argc, char** argv) {
             const int64_t last_turn = turn_at;   // ckpt=0 drops the split there, the root is still looked for before it
             if (!req_ckpt) turn_at = -1;
             int64_t root_at = -1;
-            if (o.prompt_cache > 0 && o.turn_token >= 0 && o.prompt_cache_root > 0 && (read_from == 0 || resumed_from0))
+            // STRATA_PREFIX_ROOT_SPILL (default on; =0 is the A/B escape): a request whose pin=N sits BELOW the end
+            // of its system prompt (zoocode's deep layout pins the head every workspace shares; the tail past it -
+            // cwd, project rules, system info - is the workspace's own) also cuts the root when it did NOT read from
+            // token 0 - the new chat that restored the shared head's pfx - and spills it as one more prefix, the
+            // workspace's own pfx. The next new chat of that workspace restores the whole system prompt from it;
+            // another workspace does not match it and falls back to the head. Needs the disk store: without one
+            // the extra checkpoint would only cost RAM.
+            static const bool root_spill_env = [] {
+                const char* e = std::getenv("STRATA_PREFIX_ROOT_SPILL");
+                return e == nullptr || std::strcmp(e, "0") != 0;
+            }();
+            const bool root_spill = root_spill_env && req_pin > 0 && req_ckpt && o.prompt_cache >= 3 &&
+                                    disk_store_ptr != nullptr && spill_attached;
+            if (o.prompt_cache > 0 && o.turn_token >= 0 && o.prompt_cache_root > 0 &&
+                (read_from == 0 || resumed_from0 || root_spill))
                 for (int64_t i = 1; i < last_turn; ++i)
                     if (ids[(size_t) i] == o.turn_token) {
-                        if (i >= o.prompt_cache_root) root_at = i;
+                        if (i >= o.prompt_cache_root && (read_from == 0 || resumed_from0 || (i > read_from && i > req_pin)))
+                            root_at = i;
                         break;
                     }
+            // the root is a workspace prefix of its own only when the pin is below it (an auto pin at the end of the
+            // system message IS the root, and the pin path already spills it)
+            const bool root_own_prefix = root_spill && root_at > req_pin;
             static const bool message_checkpoint = [] {
                 const char* e = std::getenv("STRATA_CACHE_MESSAGE_BOUNDARY");
                 return e != nullptr && std::atoi(e) != 0;
@@ -18786,6 +18823,25 @@ int main(int argc, char** argv) {
                     }
                     std::fprintf(stderr, "strata serve: checkpoint at %lld skipped: its state could not be copied out (see "
                                          "above); the request goes on without it\n", (long long) to);
+                }
+                // ── The workspace's own prefix (STRATA_PREFIX_ROOT_SPILL): the root just cut is the end of this
+                // workspace's system prompt, past the shared head the pin holds. Same capture as the pin's (at == to:
+                // the session IS the prefix), held by its ids so another workspace with a prompt of the same length
+                // still gets its own. A failed capture is not recorded: the next new chat of the workspace retries.
+                if (to == root_at && root_own_prefix) {
+                    const std::pair<int64_t, uint64_t> key{root_at, ids_hash(ids, (size_t) root_at)};
+                    if (std::find(prefix_held_roots.begin(), prefix_held_roots.end(), key) == prefix_held_roots.end()) {
+                        const ConvCheckpoint* root_ckpt = nullptr;
+                        for (const ConvCheckpoint& c : checks)
+                            if ((int64_t) c.ids.size() == root_at) root_ckpt = &c;
+                        if (root_ckpt != nullptr) {
+                            if (spill_prefix_snapshot(root_at, *root_ckpt, "workspace system prompt", false))
+                                prefix_held_roots.push_back(key);
+                        } else {
+                            std::fprintf(stderr, "strata serve: prefix cache: the %lld-token system prompt end's "
+                                                 "checkpoint was not kept\n", (long long) root_at);
+                        }
+                    }
                 }
                 if (to == pin_at) {
                     if (pin_checkpoint(pin_at)) {

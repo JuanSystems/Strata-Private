@@ -144,6 +144,13 @@ más tiempo, no la más nueva.
 - **Un prefijo compartido (`pin=N`) también se guarda.** Su instantánea `pfx-*.bin` queda en el mismo
 directorio, así que el caché entre conversaciones tampoco depende de que el prefijo se acabe de crear en
 el request actual.
+- **Un prefijo por workspace.** Si el pin queda antes del final del prompt de sistema (la cabeza que
+comparten varios repos, como en el modo "Profundo" de Zoo-Code), el final del prompt de sistema de cada
+workspace (el primer turno en `--prompt-cache-root` o más allá) se guarda como su propio `pfx-*.bin`.
+Así, una conversación nueva del mismo repo retoma desde ahí y no desde la cabeza compartida. Por
+encima de la mitad del presupuesto, los prefijos también compiten en el LRU: se va el workspace que lleva
+más tiempo sin usarse y la cabeza compartida se queda. Con `STRATA_PREFIX_ROOT_SPILL=0` solo se guarda
+el pin, como antes.
 - **Si el disco está lleno o el archivo está corrupto, no rompe nada.** La conversación se descarta y el
 motor cae en el comportamiento de siempre: releer el prompt.
 - **A/B seguro.** Con `--conversation-spill-gib 0` no se crea ningún archivo y el camino es el del motor

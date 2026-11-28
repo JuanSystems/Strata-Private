@@ -3180,6 +3180,91 @@ int main() {
         junsetenv("STRATA_SPILL_JOURNAL");
     }
 
+    // ── 62. One prefix per workspace (STRATA_PREFIX_ROOT_SPILL): zoocode's deep layout pins the head every
+    // workspace shares, and each workspace's system-prompt end lands as a prefix of its own. Two of them
+    // queue back to back without dropping the head; each workspace's new chat resumes at its own end, an
+    // unknown workspace at the head; past half the budget the prefixes compete in the LRU, so the workspace
+    // not used for longest goes and the shared head (restored by every new chat) stays ──────────────────
+    {
+        std::vector<int32_t> head;
+        for (int32_t i = 0; i < 400; ++i) head.push_back(90000 + i);
+        auto workspace = [&](int32_t base, size_t extra) {
+            std::vector<int32_t> v = head;
+            for (int32_t i = 0; i < (int32_t) extra; ++i) v.push_back(base + i);
+            return v;
+        };
+        const std::vector<int32_t> ws_a = workspace(91000, 100);
+        const std::vector<int32_t> ws_b = workspace(92000, 100);   // the same length as A, other ids
+        auto chat_of = [](std::vector<int32_t> v, int32_t base) {
+            for (int32_t i = 0; i < 50; ++i) v.push_back(base + i);
+            return v;
+        };
+        const auto rdir = dir / "workspace_prefixes";
+        // a conversation of workspace A (live past its deepest checkpoint: not the prefix shape)
+        auto conv_of_a = [&]() {
+            SavedConversation s = pin_image(chat_of(ws_a, 95000));
+            s.checkpoints[0] = jckpt(ws_a, 22);
+            return s;
+        };
+        uint64_t three_bytes = 0, b_bytes = 0, conv_bytes = 0;
+        {
+            // the sizes, measured in a scratch store with room for everything
+            ConversationDiskStore store((dir / "workspace_sizes").string(), 1ull << 30, &id);
+            (void) store.put(pin_image(head), 1, id, {}, true);
+            (void) store.put(pin_image(ws_a), 2, id, {}, true);
+            const uint64_t two = store.bytes();
+            (void) store.put(pin_image(ws_b), 3, id, {}, true);
+            three_bytes = store.bytes();
+            b_bytes = three_bytes - two;
+            (void) store.put(conv_of_a(), 10, id);
+            conv_bytes = store.bytes() - three_bytes;
+        }
+        {
+            ConversationDiskStore store(rdir.string(), 1ull << 30, &id);
+            check(store.put_async(pin_image(head), 1, id, {}, true), "62: the head queues");
+            check(store.put_async(pin_image(ws_a), 2, id, {}, true), "62: workspace A's end queues right behind it");
+            check(store.put_async(pin_image(ws_b), 3, id, {}, true), "62: workspace B's end queues");
+            store.flush_pending();
+            check(fs::exists(rdir / "pfx-1.bin") && fs::exists(rdir / "pfx-2.bin"),
+                  "62: two prefixes queued back to back both land (the second does not drop the head)");
+            auto pins = store.prefix_pin_lengths();
+            std::sort(pins.begin(), pins.end());
+            check(pins.size() == 3 && pins[0] == 400 && pins[1] == 500 && pins[2] == 500,
+                  "62: the head and both workspace ends are prefixes (equal lengths are not deduped)");
+            auto ma = store.best(chat_of(ws_a, 93000), {}, false);
+            check(ma.serial == 2 && ma.tokens == 500, "62: a new chat of workspace A resumes at A's end");
+            auto mb = store.best(chat_of(ws_b, 93000), {}, false);
+            check(mb.serial == 3 && mb.tokens == 500, "62: a new chat of workspace B resumes at B's end");
+            auto mc = store.best(chat_of(workspace(94000, 100), 93000), {}, false);
+            check(mc.serial == 1 && mc.tokens == 400, "62: an unknown workspace falls back to the shared head");
+        }
+        fs::remove_all(rdir);
+        {
+            // room for the three prefixes and the conversation minus half a workspace end: the conversation
+            // forces one eviction, and the prefixes hold well over half the budget, so they are not spared
+            const uint64_t budget = three_bytes + conv_bytes - b_bytes / 2;
+            check(three_bytes > budget / 2, "62: (setup) the prefixes take more than half the budget");
+            ConversationDiskStore store(rdir.string(), budget, &id);
+            check(store.put(pin_image(head), 1, id, {}, true), "62: the head lands");
+            check(store.put(pin_image(ws_a), 2, id, {}, true), "62: A's end lands");
+            check(store.put(pin_image(ws_b), 3, id, {}, true), "62: B's end lands");
+            {
+                ConversationCache::Match m = store.best(chat_of(ws_a, 93100), {}, false);
+                check(m.serial == 2, "62: A is used again (its stamp is bumped)");
+                (void) store.take(m, id);
+                m = store.best(chat_of(workspace(94000, 100), 93100), {}, false);
+                check(m.serial == 1, "62: a new chat elsewhere restores the head");
+                (void) store.take(m, id);
+            }
+            // B (the least recently used) goes for the conversation
+            check(store.put(conv_of_a(), 10, id), "62: a conversation lands over budget pressure");
+            check(fs::exists(rdir / "conv-10.bin"), "62: ...as conv-10.bin");
+            check(!fs::exists(rdir / "pfx-3.bin") && fs::exists(rdir / "pfx-1.bin") && fs::exists(rdir / "pfx-2.bin"),
+                  "62: past half the budget the least recently used workspace end is evicted, the head stays");
+            check(store.bytes() <= budget, "62: the store stays inside its budget");
+        }
+    }
+
     fs::remove_all(dir);
     std::printf("conversation_disk_store_test: %d checks passed\n", checks);
     return 0;

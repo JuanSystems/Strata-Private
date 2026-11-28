@@ -310,7 +310,7 @@ bool ConversationDiskStore::put_async(SavedConversation&& image, uint64_t serial
     bool inline_write = false;   // thread creation failed: write on the calling thread
     {
         std::lock_guard<std::mutex> lk(writer_mu_);
-        // Queue: at most ONE conversation image plus ONE prefix image (plus the one in the
+        // Queue: at most ONE conversation image plus TWO prefix images (plus the one in the
         // writer's hands). Each queued conversation image is hundreds of MiB of host RAM and
         // Kaggle-class boxes run close to the floor; a prefix snapshot is tens of MiB. The
         // back-to-back parks that overflow the queue are the retry loop's earlier capture of
@@ -318,6 +318,15 @@ bool ConversationDiskStore::put_async(SavedConversation&& image, uint64_t serial
         // loss is unrecoverable this run (the engine spills once per pin length), so a queued
         // prefix is NEVER dropped for an arriving conversation image: each kind only replaces
         // its own.
+        // Prefixes queue TWO deep: one request can spill two different ones back to back — the
+        // shared head (pin=N, the same for every workspace under zoocode's deep layout) and,
+        // a few thousand tokens later, the end of that workspace's own system prompt. With one
+        // slot the second dropped the first whenever the writer was still busy, and the head
+        // (already counted as held) was lost for the run.
+        const size_t queue_cap = prefix ? 2 : 1;
+        size_t queued_same = 0;
+        for (const PendingWrite& q : pending_) queued_same += q.prefix == prefix ? 1 : 0;
+        if (queued_same >= queue_cap)
         for (auto it = pending_.begin(); it != pending_.end(); ++it)
             if (it->prefix == prefix) {
                 ++async_dropped_;
@@ -1567,14 +1576,28 @@ bool ConversationDiskStore::evict_oldest(uint64_t protect_serial) {
     // With only prefixes left, the least recently used still goes (a full disk must not wedge
     // parking) — unless the only thing left is a protected append's own base: its record may
     // then run over the budget rather than destroy the base it extends.
-    size_t victim = SIZE_MAX;
-    for (size_t i = 0; i < entries_.size(); ++i) {
-        if (is_prefix_entry(entries_[i]) || entries_[i].serial == protect_serial) continue;
-        if (victim == SIZE_MAX || entries_[i].used < entries_[victim].used) victim = i;
-    }
+    // The spare holds only while the prefixes take at most HALF the budget: under zoocode's deep
+    // layout every workspace adds its own prefix (the end of its system prompt, hundreds of MiB),
+    // and an unconditional spare let them fill the disk and starve every conversation. Past
+    // half, prefixes compete in the plain LRU — the shared head is restored by every new
+    // conversation (take() bumps its stamp), so a workspace not opened for a while goes first.
+    uint64_t prefix_bytes = 0;
+    for (const DiskEntry& e : entries_)
+        if (is_prefix_entry(e)) prefix_bytes += e.file_bytes;
+    const bool spare_prefixes = prefix_bytes <= budget_ / 2;
+    auto lru_of = [&](bool skip_prefixes) {
+        size_t v = SIZE_MAX;
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            if ((skip_prefixes && is_prefix_entry(entries_[i])) || entries_[i].serial == protect_serial) continue;
+            if (v == SIZE_MAX || entries_[i].used < entries_[v].used) v = i;
+        }
+        return v;
+    };
+    size_t victim = lru_of(spare_prefixes);
     if (victim == SIZE_MAX) {
         if (protect_serial != UINT64_MAX) return false;
-        victim = 0;
+        victim = lru_of(false);   // only prefixes left: the least recently used of them
+        if (victim == SIZE_MAX) return false;
     }
     const DiskEntry e = std::move(entries_[victim]);
     bytes_ -= e.file_bytes;
@@ -1984,13 +2007,21 @@ std::optional<ConversationDiskStore::DeltaBase> ConversationDiskStore::find_delt
     // — the writer thread must not wait on itself). The region every conversation of this
     // client shares: a cut at or inside it carries no identity of its own, and every
     // conversation of the client would match every other through it.
-    size_t pin_len = 0;
-    for (const auto& e : entries_)
-        if (is_prefix_entry(e) && !e.ids.empty()) pin_len = std::max(pin_len, e.ids.size());
     auto ids_prefix = [](const std::vector<int32_t>& cid, const std::vector<int32_t>& full) {
         return !cid.empty() && cid.size() <= full.size() &&
                std::equal(cid.begin(), cid.end(), full.begin());
     };
+    // With several prefixes on disk (the shared head plus one system-prompt end per workspace)
+    // the root THIS image shares is the longest one it starts with: another workspace's longer
+    // prompt end says nothing about this conversation. No prefix matching keeps today's rule
+    // (the longest of all), so a client whose prefix never matched behaves exactly as before.
+    size_t pin_len = 0, pin_len_any = 0;
+    for (const auto& e : entries_) {
+        if (!is_prefix_entry(e) || e.ids.empty()) continue;
+        pin_len_any = std::max(pin_len_any, e.ids.size());
+        if (ids_prefix(e.ids, image.live.ids)) pin_len = std::max(pin_len, e.ids.size());
+    }
+    if (pin_len == 0) pin_len = pin_len_any;
     auto imgs_contained = [](const std::vector<ConversationImageKey>& from,
                              const std::vector<ConversationImageKey>& into) {
         if (from.size() > into.size()) return false;

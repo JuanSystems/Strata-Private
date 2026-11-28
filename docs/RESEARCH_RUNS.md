@@ -27,6 +27,16 @@ some answers differ between two runs of the same prompt for that reason, with or
 shared document. The checkpoint at its end is pinned: never evicted, kept in the parked-conversation budget, kept by
 `SAVE`, and a question that resumes from it does not park the branch it leaves.
 
+With the conversation spill on, the pin is saved as a `pfx-*.bin` snapshot. The pin can sit before the end of the
+system prompt, as with the head several workspaces share (Zoo-Code's deep layout sends
+`{"message": 0, "chars": N}` there). In that case the system prompt's own end, the first turn token at or past
+`--prompt-cache-root`, is also cut and saved as a prefix of its own, keyed by its ids. This happens on the request
+that resumes from the pin too, not only on a read from token 0. A new chat in the same workspace then restores the
+whole system prompt; a chat in another workspace restores the head. The write queue holds two prefixes, so the pin
+and the root of the same request both land. Prefixes are spared by the disk LRU while they take at most half of the
+budget; past that the least recently used one is evicted, which is normally a workspace end, since every new chat
+restores the head. `STRATA_PREFIX_ROOT_SPILL=0` turns the per-workspace prefix off.
+
 | 64K document (P100) | no field | with the field |
 |---|---|---|
 | engine, raw prompts, questions 2-5 | 48.6 s | 0.35-0.53 s |
